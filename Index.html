@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Package Sticker Scanner</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--tx:#1b1f24;--mut:#6b7280;--ac:#0b6bcb;--bd:#d9dde3;--ok:#16794c;--er:#b42318}
+@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1b2027;--tx:#e8ebef;--mut:#9aa3af;--ac:#4c9aff;--bd:#323a45;--ok:#4ade80;--er:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;font:16px system-ui,sans-serif;background:var(--bg);color:var(--tx);padding:12px;max-width:640px;margin:auto}
+h1{font-size:20px;margin:4px 0 12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin-bottom:12px}
+button{font:inherit;border:0;border-radius:10px;padding:12px 14px;background:var(--ac);color:#fff;width:100%;margin-top:8px}
+button.sec{background:transparent;color:var(--tx);border:1px solid var(--bd)}
+button:disabled{opacity:.5}
+label{display:block;font-size:13px;color:var(--mut);margin-top:10px}
+input[type=text]{width:100%;font:inherit;padding:11px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--tx)}
+#preview{max-width:100%;max-height:220px;border-radius:8px;display:none;margin-top:8px}
+#chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{border:1px solid var(--ac);color:var(--ac);border-radius:16px;padding:5px 10px;font-size:14px;background:transparent;width:auto;margin:0}
+#status{font-size:14px;margin-top:8px;min-height:20px;color:var(--mut)}
+#status.ok{color:var(--ok)}#status.er{color:var(--er)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:6px 4px;border-bottom:1px solid var(--bd);word-break:break-all}
+td button{padding:4px 8px;width:auto;margin:0;background:transparent;color:var(--er);border:1px solid var(--bd)}
+.row{display:flex;gap:8px}.row button{flex:1}
+pre{white-space:pre-wrap;font-size:12px;color:var(--mut);max-height:90px;overflow:auto;margin:6px 0 0}
+</style>
+</head>
+<body>
+<h1>📦 Package Sticker Scanner</h1>
+
+<div class="card">
+  <input id="cam" type="file" accept="image/*" capture="environment" hidden>
+  <button id="scanBtn">📷 Scan sticker</button>
+  <img id="preview" alt="">
+  <div id="status"></div>
+  <div id="chips"></div>
+  <pre id="raw"></pre>
+
+  <label for="oid">Order ID</label>
+  <input id="oid" type="text" autocomplete="off" autocapitalize="characters">
+  <label for="tid">Tracking ID</label>
+  <input id="tid" type="text" autocomplete="off" autocapitalize="characters">
+  <div style="font-size:12px;color:var(--mut);margin-top:6px">Tip: tap a detected code above to put it in the field you last selected.</div>
+  <button id="addBtn">➕ Add to list</button>
+</div>
+
+<div class="card">
+  <strong>Saved: <span id="count">0</span></strong>
+  <table><thead><tr><th>#</th><th>Order ID</th><th>Tracking ID</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+  <div class="row">
+    <button id="xlsBtn">⬇ Download Excel</button>
+    <button id="clrBtn" class="sec">Clear all</button>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 'pkgscan_rows_v1';
+let rows = [];
+let lastField = $('oid');
+let worker = null;
+
+try { rows = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { rows = []; }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(rows)); } catch (e) {} };
+const say = (t, c) => { $('status').textContent = t; $('status').className = c || ''; };
+
+$('oid').onfocus = () => lastField = $('oid');
+$('tid').onfocus = () => lastField = $('tid');
+
+function render() {
+  $('count').textContent = rows.length;
+  $('rows').innerHTML = '';
+  rows.forEach((r, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + (i + 1) + '</td><td></td><td></td><td><button>✕</button></td>';
+    tr.children[1].textContent = r.order;
+    tr.children[2].textContent = r.track;
+    tr.querySelector('button').onclick = () => { rows.splice(i, 1); save(); render(); };
+    $('rows').appendChild(tr);
+  });
+}
+
+// Downscale + grayscale photo so OCR is faster and more accurate
+function prep(file) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, 1800 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = img.width * s; c.height = img.height * s;
+      const x = c.getContext('2d');
+      x.filter = 'grayscale(1) contrast(1.3)';
+      x.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(img.src);
+      c.toBlob(b => res(b), 'image/jpeg', 0.92);
+    };
+    img.onerror = rej;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+function parse(text) {
+  const clean = text.replace(/[|]/g, ' ');
+  const tokens = [...new Set((clean.match(/[A-Za-z0-9][A-Za-z0-9\-_]{5,}/g) || [])
+    .filter(t => /\d/.test(t)))];
+  let order = '', track = '';
+  const o = clean.match(/order\s*(?:id|no|number|#)?\s*[:#\-]?\s*([A-Za-z0-9\-_]{4,})/i);
+  if (o) order = o[1];
+  const t = clean.match(/(?:track(?:ing)?|awb|waybill|lr)\s*(?:id|no|number|#)?\s*[:#\-]?\s*([A-Za-z0-9\-_]{6,})/i);
+  if (t) track = t[1];
+  if (!track) {
+    const long = tokens.filter(x => x !== order).sort((a, b) => b.length - a.length)[0];
+    if (long) track = long;
+  }
+  return { order, track, tokens };
+}
+
+$('scanBtn').onclick = () => $('cam').click();
+
+$('cam').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  $('preview').src = URL.createObjectURL(f);
+  $('preview').style.display = 'block';
+  $('scanBtn').disabled = true;
+  $('chips').innerHTML = ''; $('raw').textContent = '';
+  try {
+    say('Preparing image…');
+    const blob = await prep(f);
+    if (!worker) {
+      say('Loading text reader (first time only)…');
+      worker = await Tesseract.createWorker('eng');
+    }
+    say('Reading text…');
+    const { data } = await worker.recognize(blob);
+    const p = parse(data.text || '');
+    $('raw').textContent = data.text.trim();
+    if (p.order) $('oid').value = p.order;
+    if (p.track) $('tid').value = p.track;
+    p.tokens.forEach(tk => {
+      const b = document.createElement('button');
+      b.className = 'chip'; b.textContent = tk;
+      b.onclick = () => { lastField.value = tk; };
+      $('chips').appendChild(b);
+    });
+    say(p.tokens.length ? 'Done. Check the values, fix if needed, then Add.' : 'No codes found. Retake the photo closer and well lit, or type manually.', p.tokens.length ? 'ok' : 'er');
+  } catch (err) {
+    say('Scan failed: ' + (err.message || err) + ' (internet is needed on first scan)', 'er');
+  }
+  $('scanBtn').disabled = false;
+};
+
+$('addBtn').onclick = () => {
+  const order = $('oid').value.trim(), track = $('tid').value.trim();
+  if (!order && !track) return say('Both fields are empty.', 'er');
+  if (track && rows.some(r => r.track === track)) {
+    if (!confirm('This tracking ID is already in the list. Add again?')) return;
+  }
+  rows.push({ order, track, time: new Date().toLocaleString() });
+  save(); render();
+  $('oid').value = ''; $('tid').value = '';
+  $('chips').innerHTML = ''; $('raw').textContent = '';
+  $('preview').style.display = 'none';
+  say('Saved ✔ Scan the next package.', 'ok');
+};
+
+$('xlsBtn').onclick = () => {
+  if (!rows.length) return say('Nothing to export yet.', 'er');
+  const data = [['#', 'Order ID', 'Tracking ID', 'Scanned At']]
+    .concat(rows.map((r, i) => [i + 1, r.order, r.track, r.time]));
+  const ws = XLSX.utils.aoa_to_sheet(data);
+  ws['!cols'] = [{ wch: 5 }, { wch: 24 }, { wch: 28 }, { wch: 22 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Packages');
+  XLSX.writeFile(wb, 'packages_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+};
+
+$('clrBtn').onclick = () => {
+  if (rows.length && confirm('Delete all saved rows? Download Excel first if needed.')) {
+    rows = []; save(); render();
+  }
+};
+
+render();
+</script>
+</body>
+</html>
